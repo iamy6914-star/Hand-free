@@ -1,8 +1,10 @@
 package com.pinku.gesture
 
+import android.accessibilityservice.AccessibilityService
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -10,6 +12,7 @@ import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
+import android.media.AudioManager
 import android.os.Build
 import android.os.SystemClock
 import android.util.Size
@@ -40,6 +43,7 @@ class GestureService : LifecycleService() {
     private var lastGesture = ""
     private var stableCount = 0
     private var lastFire = 0L
+    private var lastVolume = 0L
 
     private var firedOnce = ""
     private var releaseCount = 0
@@ -52,8 +56,10 @@ class GestureService : LifecycleService() {
     private var fpsStart = 0L
 
     private val STABLE_FRAMES = 2
-    private val MID_FRAMES = 3
+    private val MID_FRAMES = 4
+    private val PALM_FRAMES = 5
     private val COOLDOWN_MS = 600L
+    private val VOLUME_REPEAT_MS = 400L
     private val LONG_HOLD_MS = 1200L
     private val SHORT_MIN_MS = 300L
 
@@ -247,12 +253,26 @@ class GestureService : LifecycleService() {
         }
     }
 
+    private fun volume(up: Boolean) {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                if (up) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
+                AudioManager.FLAG_SHOW_UI
+            )
+            ControlAccessibilityService.instance?.setAction(if (up) "Volume +" else "Volume -")
+        } catch (_: Exception) {
+            ControlAccessibilityService.instance?.setAction("Volume FAIL")
+        }
+    }
+
     private fun handle(g: String) {
         val now = SystemClock.elapsedRealtime()
 
         if (g == lastGesture) stableCount++ else { lastGesture = g; stableCount = 1 }
 
-        // Like / Play-Pause ek baar chalenge, dobara tabhi jab haath hatake wapas karo
+        // Like / Play-Pause / Back ek baar chalenge, dobara tabhi jab haath hatake wapas karo
         if (firedOnce.isNotEmpty()) {
             if (g == firedOnce) {
                 releaseCount = 0
@@ -267,10 +287,20 @@ class GestureService : LifecycleService() {
         processDual(pinchState, g == "Pinch", now, { acc?.minimizeOrOpen() }, { acc?.fullscreen() })
         if (g == "OK" || g == "Pinch") return
 
-        val need = if (g == "Thumb_Up") MID_FRAMES else STABLE_FRAMES
+        // Volume: haath rokoge to baar baar badhega / ghatega
+        if (g == "Open_Palm" || g == "Thumb_Down") {
+            val volNeed = if (g == "Open_Palm") PALM_FRAMES else MID_FRAMES
+            if (stableCount >= volNeed && now - lastVolume >= VOLUME_REPEAT_MS) {
+                volume(g == "Open_Palm")
+                lastVolume = now
+            }
+            return
+        }
+
+        val need = if (g == "Thumb_Up" || g == "ILoveYou") MID_FRAMES else STABLE_FRAMES
         if (g == "None" || stableCount < need) return
 
-        val oneShot = g == "Thumb_Up" || g == "Closed_Fist"
+        val oneShot = g == "Thumb_Up" || g == "Closed_Fist" || g == "ILoveYou"
         if (oneShot && g == firedOnce) return
 
         if (now - lastFire < COOLDOWN_MS) return
@@ -281,6 +311,10 @@ class GestureService : LifecycleService() {
             "Closed_Fist" -> acc.playPause()
             "Victory"     -> acc.scrollPrevious()
             "Pointing_Up" -> acc.scrollNext()
+            "ILoveYou"    -> {
+                val ok = acc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                acc.setAction(if (ok) "Back OK" else "Back FAIL")
+            }
             else -> return
         }
         lastFire = now
