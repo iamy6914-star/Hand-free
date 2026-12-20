@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
@@ -15,6 +16,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 
 class ControlAccessibilityService : AccessibilityService() {
 
@@ -38,18 +40,25 @@ class ControlAccessibilityService : AccessibilityService() {
         private var points: List<Pair<Float, Float>>? = null
         private var fps = 0
         private var gesture = "None"
+        private var action = ""
         private val d = context.resources.displayMetrics.density
 
         private val bg = Paint().apply { color = Color.argb(160, 0, 0, 0) }
         private val dot = Paint().apply { color = Color.GREEN; isAntiAlias = true }
         private val line = Paint().apply { color = Color.CYAN; strokeWidth = 2f * d; isAntiAlias = true }
         private val text = Paint().apply { color = Color.WHITE; textSize = 12f * d; isAntiAlias = true }
+        private val actText = Paint().apply { color = Color.YELLOW; textSize = 11f * d; isAntiAlias = true }
         private val ind = Paint().apply { isAntiAlias = true }
 
         fun update(p: List<Pair<Float, Float>>?, f: Int, g: String) {
             points = p
             fps = f
             gesture = g
+            invalidate()
+        }
+
+        fun setAction(a: String) {
+            action = a
             invalidate()
         }
 
@@ -64,7 +73,7 @@ class ControlAccessibilityService : AccessibilityService() {
             c.drawText("FPS: $fps", 22f * d, 17f * d, text)
 
             val top = 26f * d
-            val areaH = h - top - 20f * d
+            val areaH = h - top - 36f * d
 
             if (pts != null && pts.size >= 21) {
                 for (e in CONNECTIONS) {
@@ -79,7 +88,8 @@ class ControlAccessibilityService : AccessibilityService() {
                 c.drawText("Haath nahi mila", 8f * d, top + areaH / 2f, text)
             }
 
-            c.drawText(gesture, 8f * d, h - 6f * d, text)
+            c.drawText(gesture, 8f * d, h - 22f * d, text)
+            c.drawText(action, 8f * d, h - 6f * d, actText)
         }
     }
 
@@ -100,8 +110,8 @@ class ControlAccessibilityService : AccessibilityService() {
                 val d = resources.displayMetrics.density
                 val v = TrackerView(this)
                 val lp = WindowManager.LayoutParams(
-                    (120 * d).toInt(),
-                    (170 * d).toInt(),
+                    (130 * d).toInt(),
+                    (190 * d).toInt(),
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
                     PixelFormat.TRANSLUCENT
@@ -133,48 +143,123 @@ class ControlAccessibilityService : AccessibilityService() {
         mainHandler.post { tracker?.update(points, fps, gesture) }
     }
 
+    fun setAction(text: String) {
+        mainHandler.post { tracker?.setAction(text) }
+    }
+
     private fun size(): Pair<Int, Int> {
         val dm = DisplayMetrics()
         (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(dm)
         return dm.widthPixels to dm.heightPixels
     }
 
-    private fun run(path: Path, durationMs: Long) {
-        val g = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
-            .build()
-        dispatchGesture(g, null, null)
+    private fun dispatch(g: GestureDescription, name: String) {
+        val ok = dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                setAction("$name OK")
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                setAction("$name CANCEL")
+            }
+        }, null)
+        if (!ok) setAction("$name FAIL")
+    }
+
+    private fun tap(x: Float, y: Float, at: Long, dur: Long): GestureDescription.StrokeDescription {
+        val p = Path().apply { moveTo(x, y) }
+        return GestureDescription.StrokeDescription(p, at, dur)
+    }
+
+    private fun findLike(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val d = node.contentDescription?.toString()?.trim()?.lowercase()
+        if (d != null && d.startsWith("like") && !d.startsWith("liked") && node.isVisibleToUser) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val r = findLike(node.getChild(i))
+            if (r != null) return r
+        }
+        return null
+    }
+
+    private fun findScrollable(
+        node: AccessibilityNodeInfo?,
+        best: Array<AccessibilityNodeInfo?>,
+        bestArea: IntArray
+    ) {
+        if (node == null) return
+        if (node.isScrollable && node.isVisibleToUser) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            val area = r.width() * r.height()
+            if (area > bestArea[0]) {
+                bestArea[0] = area
+                best[0] = node
+            }
+        }
+        for (i in 0 until node.childCount) {
+            findScrollable(node.getChild(i), best, bestArea)
+        }
     }
 
     fun playPause() {
         val (w, h) = size()
-        val p = Path().apply { moveTo(w / 2f, h / 2f) }
-        run(p, 50)
+        val g = GestureDescription.Builder().addStroke(tap(w / 2f, h / 2f, 0, 60)).build()
+        dispatch(g, "Play/Pause")
     }
 
     fun like() {
+        try {
+            val node = findLike(rootInActiveWindow)
+            if (node != null) {
+                var n: AccessibilityNodeInfo? = node
+                while (n != null && !n.isClickable) n = n.parent
+                if (n != null && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    setAction("Like (button) OK")
+                    return
+                }
+            }
+        } catch (_: Exception) {
+        }
         val (w, h) = size()
-        val p = Path().apply { moveTo(w / 2f, h / 2f) }
-        val s1 = GestureDescription.StrokeDescription(p, 0, 40)
-        val s2 = GestureDescription.StrokeDescription(p, 120, 40)
-        dispatchGesture(GestureDescription.Builder().addStroke(s1).addStroke(s2).build(), null, null)
+        val g = GestureDescription.Builder()
+            .addStroke(tap(w / 2f, h / 2f, 0, 50))
+            .addStroke(tap(w / 2f, h / 2f, 110, 50))
+            .build()
+        dispatch(g, "Like (double tap)")
+    }
+
+    private fun swipe(fromY: Float, toY: Float, dur: Long, name: String) {
+        val (w, h) = size()
+        val x = w / 2f
+        val p = Path().apply {
+            moveTo(x, h * fromY)
+            quadTo(x + w * 0.03f, h * (fromY + toY) / 2f, x, h * toY)
+        }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p, 0, dur))
+            .build()
+        dispatch(g, name)
     }
 
     fun scrollNext() {
-        val (w, h) = size()
-        val p = Path().apply {
-            moveTo(w / 2f, h * 0.75f)
-            lineTo(w / 2f, h * 0.25f)
-        }
-        run(p, 120)
+        swipe(0.72f, 0.28f, 220, "Next")
     }
 
     fun scrollPrevious() {
-        val (w, h) = size()
-        val p = Path().apply {
-            moveTo(w / 2f, h * 0.25f)
-            lineTo(w / 2f, h * 0.75f)
+        try {
+            val best = arrayOfNulls<AccessibilityNodeInfo>(1)
+            val area = intArrayOf(0)
+            findScrollable(rootInActiveWindow, best, area)
+            val n = best[0]
+            if (n != null && n.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) {
+                setAction("Prev (scroll) OK")
+                return
+            }
+        } catch (_: Exception) {
         }
-        run(p, 120)
+        swipe(0.30f, 0.80f, 160, "Prev")
     }
 }
