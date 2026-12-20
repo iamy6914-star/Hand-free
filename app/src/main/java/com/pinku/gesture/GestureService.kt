@@ -4,6 +4,12 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.os.Build
 import android.os.SystemClock
 import androidx.camera.core.CameraSelector
@@ -28,8 +34,8 @@ class GestureService : LifecycleService() {
     private var stableCount = 0
     private var lastFire = 0L
 
-    private val STABLE_FRAMES = 4
-    private val COOLDOWN_MS = 1200L
+    private val STABLE_FRAMES = 2
+    private val COOLDOWN_MS = 700L
 
     override fun onCreate() {
         super.onCreate()
@@ -41,6 +47,8 @@ class GestureService : LifecycleService() {
                 .setBaseOptions(BaseOptions.builder().setModelAssetPath("gesture_recognizer.task").build())
                 .setRunningMode(RunningMode.IMAGE)
                 .setNumHands(1)
+                .setMinHandDetectionConfidence(0.3f)
+                .setMinHandPresenceConfidence(0.3f)
                 .build()
             recognizer = GestureRecognizer.createFromOptions(this, options)
         } catch (e: Exception) {
@@ -74,21 +82,58 @@ class GestureService : LifecycleService() {
             analysis.setAnalyzer(executor) { proxy -> analyze(proxy) }
             try {
                 provider.unbindAll()
-                provider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, analysis)
+                val camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, analysis)
+                val ev = camera.cameraInfo.exposureState
+                if (ev.isExposureCompensationSupported) {
+                    val idx = (ev.exposureCompensationRange.upper * 2) / 3
+                    camera.cameraControl.setExposureCompensationIndex(idx)
+                }
             } catch (e: Exception) {
                 stopSelf()
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private fun brighten(src: Bitmap): Bitmap {
+        val stepX = maxOf(1, src.width / 20)
+        val stepY = maxOf(1, src.height / 20)
+        var sum = 0L
+        var n = 0
+        for (y in 0 until src.height step stepY) {
+            for (x in 0 until src.width step stepX) {
+                val c = src.getPixel(x, y)
+                sum += (Color.red(c) * 299 + Color.green(c) * 587 + Color.blue(c) * 114) / 1000
+                n++
+            }
+        }
+        if (n == 0) return src
+        val avg = sum.toFloat() / n
+        if (avg >= 90f || avg < 1f) return src
+
+        val gain = minOf(3.5f, 110f / avg)
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val cm = ColorMatrix(
+            floatArrayOf(
+                gain, 0f, 0f, 0f, 0f,
+                0f, gain, 0f, 0f, 0f,
+                0f, 0f, gain, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+        val paint = Paint()
+        paint.colorFilter = ColorMatrixColorFilter(cm)
+        Canvas(out).drawBitmap(src, 0f, 0f, paint)
+        return out
+    }
+
     private fun analyze(proxy: ImageProxy) {
         try {
-            val bitmap = proxy.toBitmap()
+            val bitmap = brighten(proxy.toBitmap())
             val mpImage = BitmapImageBuilder(bitmap).build()
             val result = recognizer?.recognize(mpImage)
             val name = result?.gestures()?.firstOrNull()?.firstOrNull()?.categoryName() ?: "None"
             val score = result?.gestures()?.firstOrNull()?.firstOrNull()?.score() ?: 0f
-            handle(if (score > 0.6f) name else "None")
+            handle(if (score > 0.5f) name else "None")
         } catch (_: Exception) {
         } finally {
             proxy.close()
