@@ -1,0 +1,126 @@
+package com.pinku.gesture
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Intent
+import android.os.Build
+import android.os.SystemClock
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleService
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.gesturerecognizer.GestureRecognizer
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+class GestureService : LifecycleService() {
+
+    private var recognizer: GestureRecognizer? = null
+    private lateinit var executor: ExecutorService
+
+    private var lastGesture = ""
+    private var stableCount = 0
+    private var lastFire = 0L
+
+    private val STABLE_FRAMES = 4
+    private val COOLDOWN_MS = 1200L
+
+    override fun onCreate() {
+        super.onCreate()
+        executor = Executors.newSingleThreadExecutor()
+        startForeground(1, buildNotification())
+
+        try {
+            val options = GestureRecognizer.GestureRecognizerOptions.builder()
+                .setBaseOptions(BaseOptions.builder().setModelAssetPath("gesture_recognizer.task").build())
+                .setRunningMode(RunningMode.IMAGE)
+                .setNumHands(1)
+                .build()
+            recognizer = GestureRecognizer.createFromOptions(this, options)
+        } catch (e: Exception) {
+            stopSelf()
+            return
+        }
+        startCamera()
+    }
+
+    private fun buildNotification(): Notification {
+        val chId = "gesture"
+        val nm = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(NotificationChannel(chId, "Gesture Control", NotificationManager.IMPORTANCE_LOW))
+        }
+        return Notification.Builder(this, chId)
+            .setContentTitle("Gesture Control chalu hai")
+            .setContentText("Camera haath dekh raha hai")
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .build()
+    }
+
+    private fun startCamera() {
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            val provider = future.get()
+            val analysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageRotationEnabled(true)
+                .build()
+            analysis.setAnalyzer(executor) { proxy -> analyze(proxy) }
+            try {
+                provider.unbindAll()
+                provider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, analysis)
+            } catch (e: Exception) {
+                stopSelf()
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun analyze(proxy: ImageProxy) {
+        try {
+            val bitmap = proxy.toBitmap()
+            val mpImage = BitmapImageBuilder(bitmap).build()
+            val result = recognizer?.recognize(mpImage)
+            val name = result?.gestures()?.firstOrNull()?.firstOrNull()?.categoryName() ?: "None"
+            val score = result?.gestures()?.firstOrNull()?.firstOrNull()?.score() ?: 0f
+            handle(if (score > 0.6f) name else "None")
+        } catch (_: Exception) {
+        } finally {
+            proxy.close()
+        }
+    }
+
+    private fun handle(g: String) {
+        if (g == lastGesture) stableCount++ else { lastGesture = g; stableCount = 1 }
+        if (g == "None" || stableCount < STABLE_FRAMES) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastFire < COOLDOWN_MS) return
+
+        val acc = ControlAccessibilityService.instance ?: return
+        when (g) {
+            "Thumb_Up"    -> acc.like()
+            "Closed_Fist" -> acc.playPause()
+            "ILoveYou"    -> acc.scrollPrevious()
+            "Pointing_Up" -> acc.scrollNext()
+            else -> return
+        }
+        lastFire = now
+        stableCount = 0
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        recognizer?.close()
+        executor.shutdown()
+        super.onDestroy()
+    }
+}
