@@ -28,6 +28,12 @@ import java.util.concurrent.Executors
 
 class GestureService : LifecycleService() {
 
+    private class Dual {
+        var since = 0L
+        var missing = 0
+        var longDone = false
+    }
+
     private var recognizer: GestureRecognizer? = null
     private lateinit var executor: ExecutorService
 
@@ -38,12 +44,22 @@ class GestureService : LifecycleService() {
     private var firedOnce = ""
     private var releaseCount = 0
 
+    private val okState = Dual()
+    private val pinchState = Dual()
+
     private var frames = 0
     private var fpsNow = 0
     private var fpsStart = 0L
 
     private val STABLE_FRAMES = 2
+    private val MID_FRAMES = 3
     private val COOLDOWN_MS = 600L
+    private val LONG_HOLD_MS = 1200L
+    private val SHORT_MIN_MS = 300L
+
+    // Tracker me gesture ke saath jo r=0.xx dikhta hai wahi ye ratio hai
+    private val OK_RATIO = 0.28f
+    private val PINCH_RATIO = 0.20f
 
     override fun onCreate() {
         super.onCreate()
@@ -137,6 +153,30 @@ class GestureService : LifecycleService() {
         return out
     }
 
+    private fun dist(xs: FloatArray, ys: FloatArray, a: Int, b: Int): Float {
+        val dx = xs[a] - xs[b]
+        val dy = ys[a] - ys[b]
+        return Math.sqrt((dx * dx + dy * dy).toDouble()).toFloat()
+    }
+
+    // 👌 aur 🤏 ke liye: angutha aur index ki tip kitni paas hain, aur baaki ungliyan khuli hain ya band
+    private fun customLabel(xs: FloatArray, ys: FloatArray): Pair<String, Float> {
+        val palm = dist(xs, ys, 0, 9)
+        if (palm < 1f) return Pair("", 1f)
+        val ratio = dist(xs, ys, 4, 8) / palm
+
+        val tips = intArrayOf(12, 16, 20)
+        val pips = intArrayOf(10, 14, 18)
+        var ext = 0
+        for (i in 0..2) {
+            if (dist(xs, ys, 0, tips[i]) > dist(xs, ys, 0, pips[i]) * 1.1f) ext++
+        }
+
+        if (ratio < OK_RATIO && ext >= 2) return Pair("OK", ratio)
+        if (ratio < PINCH_RATIO && ext <= 1) return Pair("Pinch", ratio)
+        return Pair("", ratio)
+    }
+
     private fun analyze(proxy: ImageProxy) {
         try {
             val bitmap = brighten(proxy.toBitmap())
@@ -144,7 +184,19 @@ class GestureService : LifecycleService() {
             val result = recognizer?.recognize(mpImage)
             val name = result?.gestures()?.firstOrNull()?.firstOrNull()?.categoryName() ?: "None"
             val score = result?.gestures()?.firstOrNull()?.firstOrNull()?.score() ?: 0f
-            val shown = if (score > 0.45f) name else "None"
+            var label = if (score > 0.45f) name else "None"
+            var info = ""
+
+            val lm = result?.landmarks()?.firstOrNull()
+            if (lm != null && lm.size >= 21) {
+                val bw = bitmap.width.toFloat()
+                val bh = bitmap.height.toFloat()
+                val xs = FloatArray(lm.size) { lm[it].x() * bw }
+                val ys = FloatArray(lm.size) { lm[it].y() * bh }
+                val c = customLabel(xs, ys)
+                info = " r=" + String.format("%.2f", c.second)
+                if (c.first.isNotEmpty()) label = c.first
+            }
 
             frames++
             val t = SystemClock.elapsedRealtime()
@@ -153,18 +205,51 @@ class GestureService : LifecycleService() {
                 frames = 0
                 fpsStart = t
             }
-            val lm = result?.landmarks()?.firstOrNull()
             val pts: List<Pair<Float, Float>>? = lm?.map { Pair(1f - it.x(), it.y()) }
-            ControlAccessibilityService.instance?.updateTracker(pts, fpsNow, shown)
+            ControlAccessibilityService.instance?.updateTracker(pts, fpsNow, label + info)
 
-            handle(shown)
+            handle(label)
         } catch (_: Exception) {
         } finally {
             proxy.close()
         }
     }
 
+    // Jaldi chhodo = onShort, 1.2 second rok ke rakho = onLong
+    private fun processDual(s: Dual, active: Boolean, now: Long, onShort: () -> Unit, onLong: () -> Unit) {
+        if (active) {
+            s.missing = 0
+            if (s.since == 0L) {
+                s.since = now
+                s.longDone = false
+            }
+            if (!s.longDone && now - s.since >= LONG_HOLD_MS) {
+                s.longDone = true
+                if (now - lastFire >= COOLDOWN_MS) {
+                    onLong()
+                    lastFire = now
+                }
+            }
+            return
+        }
+        if (s.since == 0L) return
+        s.missing++
+        if (s.missing >= 4) {
+            val held = now - s.since
+            val wasLong = s.longDone
+            s.since = 0L
+            s.missing = 0
+            s.longDone = false
+            if (!wasLong && held >= SHORT_MIN_MS && now - lastFire >= COOLDOWN_MS) {
+                onShort()
+                lastFire = now
+            }
+        }
+    }
+
     private fun handle(g: String) {
+        val now = SystemClock.elapsedRealtime()
+
         if (g == lastGesture) stableCount++ else { lastGesture = g; stableCount = 1 }
 
         // Like / Play-Pause ek baar chalenge, dobara tabhi jab haath hatake wapas karo
@@ -177,14 +262,20 @@ class GestureService : LifecycleService() {
             }
         }
 
-        if (g == "None" || stableCount < STABLE_FRAMES) return
+        val acc = ControlAccessibilityService.instance
+        processDual(okState, g == "OK", now, { acc?.closeApp() }, { acc?.screenOff() })
+        processDual(pinchState, g == "Pinch", now, { acc?.minimizeOrOpen() }, { acc?.fullscreen() })
+        if (g == "OK" || g == "Pinch") return
+
+        val need = if (g == "Thumb_Up") MID_FRAMES else STABLE_FRAMES
+        if (g == "None" || stableCount < need) return
+
         val oneShot = g == "Thumb_Up" || g == "Closed_Fist"
         if (oneShot && g == firedOnce) return
 
-        val now = SystemClock.elapsedRealtime()
         if (now - lastFire < COOLDOWN_MS) return
+        if (acc == null) return
 
-        val acc = ControlAccessibilityService.instance ?: return
         when (g) {
             "Thumb_Up"    -> acc.like()
             "Closed_Fist" -> acc.playPause()
