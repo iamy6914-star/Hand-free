@@ -3,14 +3,17 @@ package com.pinku.gesture
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
+import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.View
@@ -35,6 +38,9 @@ class ControlAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var tracker: TrackerView? = null
+
+    private var minimizedPkg: String? = null
+    private var minimizedAt = 0L
 
     class TrackerView(context: Context) : View(context) {
         private var points: List<Pair<Float, Float>>? = null
@@ -94,9 +100,19 @@ class ControlAccessibilityService : AccessibilityService() {
     }
 
     override fun onServiceConnected() { instance = this }
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        if (minimizedPkg == null) return
+        val pkg = event.packageName?.toString() ?: return
+        if (pkg == "com.android.systemui" || pkg == packageName) return
+        if (SystemClock.elapsedRealtime() - minimizedAt > 1500) {
+            minimizedPkg = null
+        }
+    }
+
     override fun onInterrupt() {}
-    override fun onUnbind(intent: android.content.Intent?): Boolean {
+    override fun onUnbind(intent: Intent?): Boolean {
         hideTracker()
         instance = null
         return super.onUnbind(intent)
@@ -184,6 +200,25 @@ class ControlAccessibilityService : AccessibilityService() {
         return null
     }
 
+    private fun findFullscreen(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val d = node.contentDescription?.toString()?.lowercase()
+        if (d != null && (d.contains("full screen") || d.contains("fullscreen") || d.contains("full-screen"))) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val r = findFullscreen(node.getChild(i))
+            if (r != null) return r
+        }
+        return null
+    }
+
+    private fun clickNode(node: AccessibilityNodeInfo): Boolean {
+        var n: AccessibilityNodeInfo? = node
+        while (n != null && !n.isClickable) n = n.parent
+        return n != null && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+
     private fun findScrollable(
         node: AccessibilityNodeInfo?,
         best: Array<AccessibilityNodeInfo?>,
@@ -208,6 +243,98 @@ class ControlAccessibilityService : AccessibilityService() {
         val (w, h) = size()
         val g = GestureDescription.Builder().addStroke(tap(w / 2f, h / 2f, 0, 60)).build()
         dispatch(g, "Play/Pause")
+    }
+
+    // Ek gesture: app khula ho to minimize, minimize ke baad dobara karo to wahi app open
+    fun minimizeOrOpen() {
+        val saved = minimizedPkg
+        if (saved != null) {
+            minimizedPkg = null
+            try {
+                val i = Intent(Intent.ACTION_MAIN)
+                i.addCategory(Intent.CATEGORY_LAUNCHER)
+                i.setPackage(saved)
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                startActivity(i)
+                setAction("Open sent")
+                return
+            } catch (_: Exception) {
+            }
+            val ok = performGlobalAction(GLOBAL_ACTION_RECENTS)
+            setAction(if (ok) "Open (recents)" else "Open FAIL")
+            return
+        }
+
+        val pkg = try {
+            rootInActiveWindow?.packageName?.toString()
+        } catch (_: Exception) {
+            null
+        }
+        if (pkg != null && pkg != packageName && pkg != "com.android.systemui") {
+            minimizedPkg = pkg
+            minimizedAt = SystemClock.elapsedRealtime()
+        }
+        val ok = performGlobalAction(GLOBAL_ACTION_HOME)
+        setAction(if (ok) "Minimize OK" else "Minimize FAIL")
+    }
+
+    // Recents kholo, current app ka card upar swipe karke band karo, phir Home
+    fun closeApp() {
+        minimizedPkg = null
+        val ok = performGlobalAction(GLOBAL_ACTION_RECENTS)
+        if (!ok) {
+            setAction("Close FAIL")
+            return
+        }
+        setAction("Close: recents")
+        mainHandler.postDelayed({
+            val (w, h) = size()
+            val x = w / 2f
+            val p = Path().apply {
+                moveTo(x, h * 0.62f)
+                lineTo(x, h * 0.12f)
+            }
+            val g = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(p, 0, 160))
+                .build()
+            dispatch(g, "Close")
+            mainHandler.postDelayed({ performGlobalAction(GLOBAL_ACTION_HOME) }, 700)
+        }, 900)
+    }
+
+    fun screenOff() {
+        if (Build.VERSION.SDK_INT >= 28) {
+            val ok = performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+            setAction(if (ok) "Screen off OK" else "Screen off FAIL")
+        } else {
+            setAction("Screen off: Android 9+ chahiye")
+        }
+    }
+
+    fun fullscreen() {
+        try {
+            val node = findFullscreen(rootInActiveWindow)
+            if (node != null && clickNode(node)) {
+                setAction("Fullscreen OK")
+                return
+            }
+        } catch (_: Exception) {
+        }
+        val (w, h) = size()
+        val g = GestureDescription.Builder().addStroke(tap(w / 2f, h / 2f, 0, 50)).build()
+        dispatch(g, "Controls")
+        mainHandler.postDelayed({
+            try {
+                val node = findFullscreen(rootInActiveWindow)
+                if (node != null && clickNode(node)) {
+                    setAction("Fullscreen OK")
+                } else {
+                    setAction("Fullscreen button nahi mila")
+                }
+            } catch (_: Exception) {
+                setAction("Fullscreen FAIL")
+            }
+        }, 450)
     }
 
     fun like() {
