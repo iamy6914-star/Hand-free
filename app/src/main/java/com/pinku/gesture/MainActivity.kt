@@ -27,7 +27,7 @@ class MainActivity : AppCompatActivity() {
         }
         val info = TextView(this).apply {
             textSize = 16f
-            text = "👍 Like (double tap)\n✊ Play / Pause\n🤟 Up (pichla reel)\n☝️ Scroll (agla reel)\n\n" +
+            text = "👍 Like\n✊ Play / Pause\n✌️ Down (pichla reel)\n☝️ Scroll (agla reel)\n\n" +
                     "Step 1: Accessibility ON karo\nStep 2: Camera permission do\nStep 3: Start dabao"
         }
         status = TextView(this).apply { textSize = 14f; setPadding(0, 32, 0, 32) }
