@@ -29,6 +29,63 @@ import com.google.mediapipe.tasks.vision.gesturerecognizer.GestureRecognizer
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
+// Settings page aur service dono yahi list use karte hain
+object Actions {
+    val IDS = arrayOf(
+        "none", "like", "playpause", "next", "prev", "volup", "voldown", "back",
+        "home", "minopen", "close", "screenoff", "fullscreen", "recents", "notif", "shot"
+    )
+    val LABELS = arrayOf(
+        "Kuch nahi", "Like", "Play / Pause", "Agla reel", "Pichla reel", "Volume up", "Volume down", "Back",
+        "Home (minimize)", "Minimize / Open", "Close app", "Screen off", "Full screen",
+        "Recent apps", "Notification panel", "Screenshot"
+    )
+
+    val SLOT_KEYS = arrayOf(
+        "thumbup", "fist", "point", "victory", "palm", "thumbdown", "ily",
+        "ok_short", "ok_long", "pinch_short", "pinch_long"
+    )
+    val SLOT_LABELS = arrayOf(
+        "👍 Thumbs up", "✊ Mutthi", "☝️ Ek ungli", "✌️ Victory", "🖐️ Khula haath", "👎 Thumbs down", "🤟 I love you",
+        "👌 OK (jaldi)", "👌 OK (1.2 sec rok ke)", "🤏 Pinch (jaldi)", "🤏 Pinch (1.2 sec rok ke)"
+    )
+    val SLOT_DEFAULTS = arrayOf(
+        "like", "playpause", "next", "prev", "volup", "voldown", "back",
+        "close", "screenoff", "minopen", "fullscreen"
+    )
+
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("gesture_prefs", Context.MODE_PRIVATE)
+
+    // Dropdown me jo kaam chuna hai (switch OFF ho tab bhi)
+    fun raw(ctx: Context, key: String): String {
+        val i = SLOT_KEYS.indexOf(key)
+        val def = if (i >= 0) SLOT_DEFAULTS[i] else "none"
+        return prefs(ctx).getString(key, def) ?: def
+    }
+
+    fun isEnabled(ctx: Context, key: String): Boolean {
+        return prefs(ctx).getBoolean("en_" + key, true)
+    }
+
+    fun setEnabled(ctx: Context, key: String, value: Boolean) {
+        prefs(ctx).edit().putBoolean("en_" + key, value).apply()
+    }
+
+    // Service yahi use karti hai: switch OFF ho to "none" milta hai
+    fun get(ctx: Context, key: String): String {
+        if (!isEnabled(ctx, key)) return "none"
+        return raw(ctx, key)
+    }
+
+    fun set(ctx: Context, key: String, value: String) {
+        prefs(ctx).edit().putString(key, value).apply()
+    }
+
+    fun resetAll(ctx: Context) {
+        prefs(ctx).edit().clear().apply()
+    }
+}
+
 class GestureService : LifecycleService() {
 
     private class Dual {
@@ -267,12 +324,59 @@ class GestureService : LifecycleService() {
         }
     }
 
+    private fun glob(acc: ControlAccessibilityService, action: Int, name: String) {
+        val ok = acc.performGlobalAction(action)
+        acc.setAction(if (ok) "$name OK" else "$name FAIL")
+    }
+
+    // Settings me jo kaam chuna hai wo yahan chalta hai
+    private fun runAction(a: String) {
+        val acc = ControlAccessibilityService.instance ?: return
+        when (a) {
+            "like" -> acc.like()
+            "playpause" -> acc.playPause()
+            "next" -> acc.scrollNext()
+            "prev" -> acc.scrollPrevious()
+            "volup" -> volume(true)
+            "voldown" -> volume(false)
+            "back" -> glob(acc, AccessibilityService.GLOBAL_ACTION_BACK, "Back")
+            "home" -> glob(acc, AccessibilityService.GLOBAL_ACTION_HOME, "Home")
+            "minopen" -> acc.minimizeOrOpen()
+            "close" -> acc.closeApp()
+            "screenoff" -> acc.screenOff()
+            "fullscreen" -> acc.fullscreen()
+            "recents" -> glob(acc, AccessibilityService.GLOBAL_ACTION_RECENTS, "Recents")
+            "notif" -> glob(acc, AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS, "Notifications")
+            "shot" -> {
+                if (Build.VERSION.SDK_INT >= 28) {
+                    glob(acc, AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT, "Screenshot")
+                } else {
+                    acc.setAction("Screenshot: Android 9+ chahiye")
+                }
+            }
+            else -> {}
+        }
+    }
+
+    private fun slotFor(g: String): String? {
+        return when (g) {
+            "Thumb_Up" -> "thumbup"
+            "Closed_Fist" -> "fist"
+            "Pointing_Up" -> "point"
+            "Victory" -> "victory"
+            "Open_Palm" -> "palm"
+            "Thumb_Down" -> "thumbdown"
+            "ILoveYou" -> "ily"
+            else -> null
+        }
+    }
+
     private fun handle(g: String) {
         val now = SystemClock.elapsedRealtime()
 
         if (g == lastGesture) stableCount++ else { lastGesture = g; stableCount = 1 }
 
-        // Like / Play-Pause / Back ek baar chalenge, dobara tabhi jab haath hatake wapas karo
+        // Ek baar chalne wale kaam dobara tabhi chalenge jab haath hatake wapas karo
         if (firedOnce.isNotEmpty()) {
             if (g == firedOnce) {
                 releaseCount = 0
@@ -282,44 +386,42 @@ class GestureService : LifecycleService() {
             }
         }
 
-        val acc = ControlAccessibilityService.instance
-        processDual(okState, g == "OK", now, { acc?.closeApp() }, { acc?.screenOff() })
-        processDual(pinchState, g == "Pinch", now, { acc?.minimizeOrOpen() }, { acc?.fullscreen() })
+        processDual(okState, g == "OK", now,
+            { runAction(Actions.get(this, "ok_short")) },
+            { runAction(Actions.get(this, "ok_long")) })
+        processDual(pinchState, g == "Pinch", now,
+            { runAction(Actions.get(this, "pinch_short")) },
+            { runAction(Actions.get(this, "pinch_long")) })
         if (g == "OK" || g == "Pinch") return
 
+        val slot = slotFor(g) ?: return
+        val action = Actions.get(this, slot)
+        if (action == "none") return
+
+        val need = when (g) {
+            "Open_Palm" -> PALM_FRAMES
+            "Thumb_Up", "Thumb_Down", "ILoveYou" -> MID_FRAMES
+            else -> STABLE_FRAMES
+        }
+        if (stableCount < need) return
+
         // Volume: haath rokoge to baar baar badhega / ghatega
-        if (g == "Open_Palm" || g == "Thumb_Down") {
-            val volNeed = if (g == "Open_Palm") PALM_FRAMES else MID_FRAMES
-            if (stableCount >= volNeed && now - lastVolume >= VOLUME_REPEAT_MS) {
-                volume(g == "Open_Palm")
+        if (action == "volup" || action == "voldown") {
+            if (now - lastVolume >= VOLUME_REPEAT_MS) {
+                runAction(action)
                 lastVolume = now
             }
             return
         }
 
-        val need = if (g == "Thumb_Up" || g == "ILoveYou") MID_FRAMES else STABLE_FRAMES
-        if (g == "None" || stableCount < need) return
-
-        val oneShot = g == "Thumb_Up" || g == "Closed_Fist" || g == "ILoveYou"
-        if (oneShot && g == firedOnce) return
-
+        val repeatable = action == "next" || action == "prev"
+        if (!repeatable && g == firedOnce) return
         if (now - lastFire < COOLDOWN_MS) return
-        if (acc == null) return
 
-        when (g) {
-            "Thumb_Up"    -> acc.like()
-            "Closed_Fist" -> acc.playPause()
-            "Victory"     -> acc.scrollPrevious()
-            "Pointing_Up" -> acc.scrollNext()
-            "ILoveYou"    -> {
-                val ok = acc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-                acc.setAction(if (ok) "Back OK" else "Back FAIL")
-            }
-            else -> return
-        }
+        runAction(action)
         lastFire = now
         stableCount = 0
-        if (oneShot) { firedOnce = g; releaseCount = 0 }
+        if (!repeatable) { firedOnce = g; releaseCount = 0 }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
