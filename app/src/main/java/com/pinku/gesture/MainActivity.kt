@@ -8,6 +8,7 @@ import android.provider.Settings
 import android.view.Gravity
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -22,13 +23,23 @@ class MainActivity : AppCompatActivity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER_HORIZONTAL
             setPadding(48, 48, 48, 48)
         }
         val info = TextView(this).apply {
             textSize = 16f
-            text = "👍 Like\n✊ Play / Pause\n✌️ Down (pichla reel)\n☝️ Scroll (agla reel)\n\n" +
-                    "Step 1: Accessibility ON karo\nStep 2: Camera permission do\nStep 3: Start dabao"
+            text = "👍 Like\n" +
+                    "✊ Play / Pause\n" +
+                    "☝️ Agla reel\n" +
+                    "✌️ Pichla reel\n" +
+                    "🖐️ Volume up (rok ke rakho)\n" +
+                    "👎 Volume down (rok ke rakho)\n" +
+                    "🤟 Back\n" +
+                    "👌 Close (jaldi) / Power off (1.2 sec rok ke)\n" +
+                    "🤏 Minimize / Open (jaldi) / Full screen (1.2 sec rok ke)\n\n" +
+                    "Step 1: Accessibility ON karo\n" +
+                    "Step 2: Camera permission do\n" +
+                    "Step 3: Start dabao"
         }
         status = TextView(this).apply { textSize = 14f; setPadding(0, 32, 0, 32) }
 
@@ -45,7 +56,10 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { stopService(Intent(this@MainActivity, GestureService::class.java)); refresh() }
         }
         listOf(info, status, btnAcc, btnStart, btnStop).forEach { root.addView(it) }
-        setContentView(root)
+
+        val scroll = ScrollView(this)
+        scroll.addView(root)
+        setContentView(scroll)
     }
 
     override fun onResume() { super.onResume(); refresh() }
