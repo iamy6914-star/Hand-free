@@ -12,6 +12,7 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.os.Build
 import android.os.SystemClock
+import android.util.Size
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -34,13 +35,22 @@ class GestureService : LifecycleService() {
     private var stableCount = 0
     private var lastFire = 0L
 
+    private var firedOnce = ""
+    private var releaseCount = 0
+
+    private var frames = 0
+    private var fpsNow = 0
+    private var fpsStart = 0L
+
     private val STABLE_FRAMES = 2
-    private val COOLDOWN_MS = 700L
+    private val COOLDOWN_MS = 600L
 
     override fun onCreate() {
         super.onCreate()
         executor = Executors.newSingleThreadExecutor()
         startForeground(1, buildNotification())
+        fpsStart = SystemClock.elapsedRealtime()
+        ControlAccessibilityService.instance?.showTracker()
 
         try {
             val options = GestureRecognizer.GestureRecognizerOptions.builder()
@@ -78,6 +88,7 @@ class GestureService : LifecycleService() {
             val analysis = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageRotationEnabled(true)
+                .setTargetResolution(Size(360, 480))
                 .build()
             analysis.setAnalyzer(executor) { proxy -> analyze(proxy) }
             try {
@@ -133,7 +144,20 @@ class GestureService : LifecycleService() {
             val result = recognizer?.recognize(mpImage)
             val name = result?.gestures()?.firstOrNull()?.firstOrNull()?.categoryName() ?: "None"
             val score = result?.gestures()?.firstOrNull()?.firstOrNull()?.score() ?: 0f
-            handle(if (score > 0.5f) name else "None")
+            val shown = if (score > 0.45f) name else "None"
+
+            frames++
+            val t = SystemClock.elapsedRealtime()
+            if (t - fpsStart >= 1000) {
+                fpsNow = frames
+                frames = 0
+                fpsStart = t
+            }
+            val lm = result?.landmarks()?.firstOrNull()
+            val pts: List<Pair<Float, Float>>? = lm?.map { Pair(1f - it.x(), it.y()) }
+            ControlAccessibilityService.instance?.updateTracker(pts, fpsNow, shown)
+
+            handle(shown)
         } catch (_: Exception) {
         } finally {
             proxy.close()
@@ -142,7 +166,21 @@ class GestureService : LifecycleService() {
 
     private fun handle(g: String) {
         if (g == lastGesture) stableCount++ else { lastGesture = g; stableCount = 1 }
+
+        // Like / Play-Pause ek baar chalenge, dobara tabhi jab haath hatake wapas karo
+        if (firedOnce.isNotEmpty()) {
+            if (g == firedOnce) {
+                releaseCount = 0
+            } else {
+                releaseCount++
+                if (releaseCount >= 4) { firedOnce = ""; releaseCount = 0 }
+            }
+        }
+
         if (g == "None" || stableCount < STABLE_FRAMES) return
+        val oneShot = g == "Thumb_Up" || g == "Closed_Fist"
+        if (oneShot && g == firedOnce) return
+
         val now = SystemClock.elapsedRealtime()
         if (now - lastFire < COOLDOWN_MS) return
 
@@ -150,12 +188,13 @@ class GestureService : LifecycleService() {
         when (g) {
             "Thumb_Up"    -> acc.like()
             "Closed_Fist" -> acc.playPause()
-            "ILoveYou"    -> acc.scrollPrevious()
+            "Victory"     -> acc.scrollPrevious()
             "Pointing_Up" -> acc.scrollNext()
             else -> return
         }
         lastFire = now
         stableCount = 0
+        if (oneShot) { firedOnce = g; releaseCount = 0 }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -164,6 +203,7 @@ class GestureService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        ControlAccessibilityService.instance?.hideTracker()
         recognizer?.close()
         executor.shutdown()
         super.onDestroy()
